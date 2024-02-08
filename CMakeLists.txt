@@ -19,9 +19,19 @@ FetchContent_Declare(googletest
   GIT_TAG v1.14.0)
 FetchContent_MakeAvailable(googletest)
 
+add_executable(chat_server src/main.cpp src/chat_server.cpp)
+target_include_directories(chat_server PRIVATE include)
+
 enable_testing()
 add_executable(tests tests/main_test.cpp)
 target_include_directories(tests PRIVATE include)
 target_link_libraries(tests PRIVATE GTest::gtest_main)
 include(GoogleTest)
 gtest_discover_tests(tests)
+
+# These tests start the real server and talk to it over TCP.
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(NAME server_tests
+  COMMAND Python3::Interpreter ${CMAKE_SOURCE_DIR}/tests/test_chat_server.py -v)
+set_tests_properties(server_tests PROPERTIES TIMEOUT 120
+  ENVIRONMENT "CHAT_SERVER=$<TARGET_FILE:chat_server>;PYTHONDONTWRITEBYTECODE=1")
