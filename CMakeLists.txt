@@ -23,7 +23,7 @@ add_executable(chat_server src/main.cpp src/chat_server.cpp)
 target_include_directories(chat_server PRIVATE include)
 
 enable_testing()
-add_executable(tests tests/main_test.cpp)
+add_executable(tests tests/extract_lines_test.cpp src/extract_lines.cpp)
 target_include_directories(tests PRIVATE include)
 target_link_libraries(tests PRIVATE GTest::gtest_main)
 include(GoogleTest)
