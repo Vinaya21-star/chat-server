@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "extract_lines.h"
+#include "protocol.h"
 
 namespace {
 
@@ -114,7 +115,37 @@ void ChatServer::read_from(Client& client) {
 }
 
 void ChatServer::handle_line(Client& client, const std::string& line) {
-  send_text(client, line + "\n");
+  if (line.starts_with("NICK ")) {
+    set_name(client, line.substr(5));
+  } else if (line == "LIST") {
+    list_names(client);
+  } else {
+    send_text(client, "ERR unknown command\n");
+  }
+}
+
+void ChatServer::set_name(Client& client, const std::string& name) {
+  if (!is_valid_name(name)) {
+    send_text(client, "ERR name must be 1-20 letters, digits or underscores\n");
+    return;
+  }
+  for (const auto& [fd, other] : clients_) {
+    if (&other != &client && other.name == name) {
+      send_text(client, "ERR name taken\n");
+      return;
+    }
+  }
+  client.name = name;
+}
+
+void ChatServer::list_names(Client& client) {
+  // Lines from the server itself start with "*", which no name can contain, so
+  // nobody can fake one with MSG.
+  std::string reply = "* users:";
+  for (const auto& [fd, other] : clients_) {
+    if (!other.name.empty()) reply += " " + other.name;
+  }
+  send_text(client, reply + "\n");
 }
 
 void ChatServer::send_text(Client& client, std::string_view text) {

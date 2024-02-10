@@ -3,7 +3,7 @@ import subprocess
 import time
 import unittest
 
-from harness import SERVER, Client, Server
+from harness import SERVER, Client, Server, wait_until
 
 
 class ServerTest(unittest.TestCase):
@@ -31,8 +31,7 @@ class ListenTest(ServerTest):
 
     def test_restart_on_the_same_port(self):
         client = self.connect()
-        client.send(b"x\n")
-        client.recv_line()
+        client.nick("asha")
         # The server closes first, so its side goes to TIME_WAIT.
         self.server.process.kill()
         self.server.process.wait()
@@ -50,27 +49,26 @@ class ListenTest(ServerTest):
 
 class ConnectionTest(ServerTest):
     def assert_works(self, client):
-        client.send(b"hello\n")
-        self.assertEqual(client.recv_line(), "hello")
+        client.send(b"LIST\n")
+        self.assertTrue(client.recv_line().startswith("* users:"))
 
     def test_silent_client_does_not_block_others(self):
         silent = self.connect()
-        silent.send(b"half a li")
+        silent.send(b"NICK a\nLI")
         first, second = self.connect(), self.connect()
         self.assert_works(second)
         self.assert_works(first)
-        silent.send(b"ne\n")
-        self.assertEqual(silent.recv_line(), "half a line")
+        silent.send(b"ST\n")
+        self.assertEqual(silent.recv_line(), "* users: a")
 
     def test_one_byte_at_a_time(self):
         client = self.connect()
         # Without NODELAY the kernel would glue the bytes together again.
         client.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        for byte in b"one\r\ntwo\n":
+        for byte in b"NICK slow\r\nLIST\n":
             client.send(bytes([byte]))
             time.sleep(0.002)
-        self.assertEqual(client.recv_line(), "one")
-        self.assertEqual(client.recv_line(), "two")
+        self.assertEqual(client.recv_line(), "* users: slow")
 
     def test_abrupt_disconnect(self):
         victim, survivor = self.connect(), self.connect()
@@ -83,9 +81,63 @@ class ConnectionTest(ServerTest):
         survivor = self.connect()
         for _ in range(20):
             victim = self.connect()
-            victim.send(b"x\n" * 1000)
+            victim.send(b"LIST\n" * 1000)
             victim.reset()
         self.assert_works(survivor)
+
+
+class NameTest(ServerTest):
+    def test_list_works_before_nick(self):
+        client = self.connect()
+        client.send(b"LIST\n")
+        self.assertEqual(client.recv_line(), "* users:")
+
+    def test_list_shows_everyone_with_a_name(self):
+        self.connect().nick("asha")
+        self.connect()  # never picks a name
+        last = self.connect()
+        last.nick("ben")
+        last.send(b"LIST\n")
+        self.assertCountEqual(last.recv_line().split(), ["*", "users:", "asha", "ben"])
+
+    def test_name_taken(self):
+        self.connect().nick("asha")
+        client = self.connect()
+        client.send(b"NICK asha\nLIST\n")
+        self.assertEqual(client.recv_line(), "ERR name taken")
+        self.assertEqual(client.recv_line(), "* users: asha")
+
+    def test_own_name_again_is_fine(self):
+        client = self.connect()
+        client.nick("asha")
+        client.nick("asha")
+
+    def test_name_is_free_after_disconnect(self):
+        for disconnect in (Client.close, Client.reset):
+            first, second = self.connect(), self.connect()
+            first.nick("asha")
+            disconnect(first)
+            wait_until(lambda: self.names_seen_by(second) == [])
+            second.nick("asha")
+            second.close()
+            watcher = self.connect()
+            wait_until(lambda: self.names_seen_by(watcher) == [])
+
+    def names_seen_by(self, client):
+        client.send(b"LIST\n")
+        return client.recv_line().split()[2:]
+
+    def test_bad_names(self):
+        client = self.connect()
+        for name in (b"", b"two words", b"x" * 21, b"a:b", b"\xff"):
+            client.send(b"NICK " + name + b"\n")
+            self.assertTrue(client.recv_line().startswith("ERR name must be"))
+
+    def test_unknown_commands(self):
+        client = self.connect()
+        for line in (b"", b"HELLO", b"list", b"LIST all", b"NICK", b" LIST"):
+            client.send(line + b"\n")
+            self.assertEqual(client.recv_line(), "ERR unknown command")
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@
 
 struct Client {
   UniqueFd fd;
+  std::string name;      // empty until the first successful NICK
   std::string in;        // received, not yet a full line
   bool closing = false;  // removed at the end of the current poll pass
 };
@@ -28,6 +29,8 @@ class ChatServer {
   void accept_clients();
   void read_from(Client& client);
   void handle_line(Client& client, const std::string& line);
+  void set_name(Client& client, const std::string& name);
+  void list_names(Client& client);
   void send_text(Client& client, std::string_view text);
   void remove_closed_clients();
 

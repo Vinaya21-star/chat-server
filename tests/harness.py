@@ -4,6 +4,7 @@ import os
 import socket
 import struct
 import subprocess
+import time
 
 SERVER = os.environ["CHAT_SERVER"]
 TIMEOUT = 10  # seconds; only reached when something is broken
@@ -56,3 +57,19 @@ class Client:
         no_linger = struct.pack("ii", 1, 0)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, no_linger)
         self.sock.close()
+
+    def nick(self, name):
+        """Takes a name and waits until the server has done it.
+
+        NICK is silent when it works, so LIST serves as the confirmation.
+        """
+        self.send(f"NICK {name}\nLIST\n".encode())
+        reply = self.recv_line()
+        assert reply.startswith("* users:") and name in reply.split(), reply
+
+
+def wait_until(condition):
+    deadline = time.monotonic() + TIMEOUT
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.01)
