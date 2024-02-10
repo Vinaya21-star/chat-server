@@ -68,7 +68,12 @@ void ChatServer::run() {
   while (true) {
     std::vector<pollfd> ready;
     ready.push_back({listen_fd_.get(), POLLIN, 0});
-    for (const auto& [fd, client] : clients_) ready.push_back({fd, POLLIN, 0});
+    for (const auto& [fd, client] : clients_) {
+      // A socket is nearly always writable, so asking for POLLOUT with nothing
+      // to send would wake us at once, every time, and use a full CPU core.
+      const short events = client.out.empty() ? POLLIN : POLLIN | POLLOUT;
+      ready.push_back({fd, events, 0});
+    }
 
     // -1: sleep until something happens, so an idle server uses no CPU.
     if (poll(ready.data(), ready.size(), -1) < 0) {
@@ -78,9 +83,11 @@ void ChatServer::run() {
 
     if (ready[0].revents != 0) accept_clients();
     for (std::size_t i = 1; i < ready.size(); ++i) {
+      Client& client = clients_.at(ready[i].fd);
+      if (ready[i].revents & POLLOUT) write_to(client);
       // poll reports POLLHUP and POLLERR without being asked. Reading handles
       // those too: recv returns 0 or the error, and the client gets removed.
-      if (ready[i].revents != 0) read_from(clients_.at(ready[i].fd));
+      if (ready[i].revents & ~POLLOUT) read_from(client);
     }
     remove_closed_clients();
   }
@@ -116,6 +123,19 @@ void ChatServer::read_from(Client& client) {
   }
 }
 
+void ChatServer::write_to(Client& client) {
+  // MSG_NOSIGNAL: writing to a closed connection must return an error, not
+  // kill the server with SIGPIPE.
+  const ssize_t sent =
+      send(client.fd.get(), client.out.data(), client.out.size(), MSG_NOSIGNAL);
+  if (sent >= 0) {
+    // send may take only a part. The rest waits for the next POLLOUT.
+    client.out.erase(0, static_cast<std::size_t>(sent));
+  } else if (!is_try_again(errno)) {
+    client.closing = true;
+  }
+}
+
 void ChatServer::handle_line(Client& client, const std::string& line) {
   if (line.starts_with("NICK ")) {
     set_name(client, line.substr(5));
@@ -126,18 +146,19 @@ void ChatServer::handle_line(Client& client, const std::string& line) {
   } else if (line == "QUIT") {
     client.closing = true;
   } else {
-    send_text(client, "ERR unknown command\n");
+    queue_text(client, "ERR unknown command\n");
   }
 }
 
 void ChatServer::set_name(Client& client, const std::string& name) {
   if (!is_valid_name(name)) {
-    send_text(client, "ERR name must be 1-20 letters, digits or underscores\n");
+    queue_text(client,
+               "ERR name must be 1-20 letters, digits or underscores\n");
     return;
   }
   for (const auto& [fd, other] : clients_) {
     if (&other != &client && other.name == name) {
-      send_text(client, "ERR name taken\n");
+      queue_text(client, "ERR name taken\n");
       return;
     }
   }
@@ -158,12 +179,12 @@ void ChatServer::list_names(Client& client) {
   for (const auto& [fd, other] : clients_) {
     if (!other.name.empty()) reply += " " + other.name;
   }
-  send_text(client, reply + "\n");
+  queue_text(client, reply + "\n");
 }
 
 void ChatServer::say(Client& client, const std::string& message) {
   if (client.name.empty()) {
-    send_text(client, "ERR pick a name first\n");
+    queue_text(client, "ERR pick a name first\n");
     return;
   }
   broadcast(client, client.name + ": " + message + "\n");
@@ -175,18 +196,13 @@ void ChatServer::say(Client& client, const std::string& message) {
 void ChatServer::broadcast(const Client& from, const std::string& line) {
   for (auto& [fd, client] : clients_) {
     if (&client != &from && !client.name.empty() && !client.closing) {
-      send_text(client, line);
+      queue_text(client, line);
     }
   }
 }
 
-void ChatServer::send_text(Client& client, std::string_view text) {
-  // MSG_NOSIGNAL: writing to a closed connection must return an error, not
-  // kill the server with SIGPIPE.
-  if (send(client.fd.get(), text.data(), text.size(), MSG_NOSIGNAL) < 0 &&
-      !is_try_again(errno)) {
-    client.closing = true;
-  }
+void ChatServer::queue_text(Client& client, std::string_view text) {
+  client.out += text;
 }
 
 void ChatServer::remove_closed_clients() {
@@ -198,8 +214,12 @@ void ChatServer::remove_closed_clients() {
         clients_, [](const auto& entry) { return entry.second.closing; });
     if (it == clients_.end()) return;
 
-    const Client gone = std::move(it->second);
+    Client gone = std::move(it->second);
     clients_.erase(it);
+    // One last try, so that LIST followed by QUIT still gets its reply. What
+    // the socket doesn't take now is dropped: waiting for it would let a client
+    // that never reads stay forever.
+    if (!gone.out.empty()) write_to(gone);
     if (!gone.name.empty()) broadcast(gone, "* " + gone.name + " left\n");
   }  // `gone` closes the socket here
 }

@@ -29,8 +29,13 @@ class Server:
 
 
 class Client:
-    def __init__(self, server):
-        self.sock = socket.create_connection((server.host, server.port), TIMEOUT)
+    def __init__(self, server, receive_buffer=None):
+        self.sock = socket.socket()
+        self.sock.settimeout(TIMEOUT)
+        if receive_buffer:
+            # Only works before connecting. A small buffer fills up sooner.
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive_buffer)
+        self.sock.connect((server.host, server.port))
         self.buffer = b""
 
     def send(self, data):
@@ -67,6 +72,27 @@ class Client:
         while not (reply := self.recv_line()).startswith("* users:"):
             assert not reply.startswith("ERR"), reply
         assert name in reply.split(), reply
+
+
+def kernel_backlog(server, client):
+    """Bytes from server to client that the kernel holds, on both sides.
+
+    A row of /proc/net/tcp has the local address, the remote address, the state
+    and "tx_queue:rx_queue", with ports and sizes in hex.
+    """
+    client_port = client.sock.getsockname()[1]
+    held = 0
+    with open("/proc/net/tcp") as table:
+        next(table)
+        for row in table:
+            _, local, remote, _, queues, *_ = row.split()
+            ports = tuple(int(address.split(":")[1], 16) for address in (local, remote))
+            tx_queue, rx_queue = (int(size, 16) for size in queues.split(":"))
+            if ports == (server.port, client_port):
+                held += tx_queue
+            elif ports == (client_port, server.port):
+                held += rx_queue
+    return held
 
 
 def wait_until(condition):

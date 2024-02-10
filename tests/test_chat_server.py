@@ -3,7 +3,7 @@ import subprocess
 import time
 import unittest
 
-from harness import SERVER, Client, Server, wait_until
+from harness import SERVER, Client, Server, kernel_backlog, wait_until
 
 
 class ServerTest(unittest.TestCase):
@@ -12,8 +12,8 @@ class ServerTest(unittest.TestCase):
         # A lambda because a test may replace self.server.
         self.addCleanup(lambda: self.server.stop())
 
-    def connect(self):
-        client = Client(self.server)
+    def connect(self, **options):
+        client = Client(self.server, **options)
         self.addCleanup(client.close)
         return client
 
@@ -227,6 +227,56 @@ class QuitTest(ServerTest):
         self.assertEqual(ben.recv_line(), "* asha left")
         ben.send(b"LIST\n")
         self.assertEqual(ben.recv_line(), "* users: ben")
+
+
+class OutputTest(ServerTest):
+    def fill_kernel_buffers(self, reader, talker, want_unsent):
+        """talker talks until the server itself holds back data for reader.
+
+        reader must not read. Returns the lines that reader should get.
+        """
+        expected = []
+        total = 0
+        while True:
+            batch = [f"{len(expected) + i:06d}{'x' * 1000}" for i in range(8)]
+            talker.send("".join(f"MSG {text}\n" for text in batch).encode())
+            expected += [f"talker: {text}" for text in batch]
+            total += sum(len(line) + 1 for line in expected[-len(batch) :])
+
+            # What isn't in the kernel is still in the server's own buffer.
+            # Without a full socket that drops to 0 almost at once.
+            for _ in range(20):
+                unsent = total - kernel_backlog(self.server, reader)
+                if unsent <= 0:
+                    break
+                time.sleep(0.005)
+            if unsent >= want_unsent:
+                return expected
+
+    def test_output_waits_for_a_full_socket(self):
+        talker = self.connect()
+        reader = self.connect(receive_buffer=4096)
+        reader.nick("reader")
+        talker.nick("talker")
+        self.assertEqual(reader.recv_line(), "* talker joined")
+
+        expected = self.fill_kernel_buffers(reader, talker, want_unsent=10_000)
+        for line in expected:
+            self.assertEqual(reader.recv_line(), line)
+        # Both connections still work afterwards.
+        reader.send(b"MSG got it\n")
+        self.assertEqual(talker.recv_line(), "reader: got it")
+
+    def test_quit_does_not_wait_for_a_client_that_never_reads(self):
+        talker = self.connect()
+        reader = self.connect(receive_buffer=4096)
+        reader.nick("reader")
+        talker.nick("talker")
+        reader.recv_line()
+
+        self.fill_kernel_buffers(reader, talker, want_unsent=10_000)
+        reader.send(b"QUIT\n")
+        self.assertEqual(talker.recv_line(), "* reader left")
 
 
 if __name__ == "__main__":
