@@ -5,9 +5,11 @@
 #include <poll.h>
 #include <sys/socket.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <stdexcept>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include "extract_lines.h"
@@ -139,7 +141,14 @@ void ChatServer::set_name(Client& client, const std::string& name) {
       return;
     }
   }
-  client.name = name;
+  if (client.name == name) return;
+
+  const std::string old_name = std::exchange(client.name, name);
+  if (old_name.empty()) {
+    broadcast(client, "* " + name + " joined\n");
+  } else {
+    broadcast(client, "* " + old_name + " is now " + name + "\n");
+  }
 }
 
 void ChatServer::list_names(Client& client) {
@@ -181,7 +190,16 @@ void ChatServer::send_text(Client& client, std::string_view text) {
 }
 
 void ChatServer::remove_closed_clients() {
-  std::erase_if(clients_, [](const auto& entry) {
-    return entry.second.closing;  // erasing closes the socket (UniqueFd)
-  });
+  // Start over after each removal: announcing that one client left can find
+  // out that another connection is broken too. Each round removes a client, so
+  // this ends.
+  while (true) {
+    const auto it = std::ranges::find_if(
+        clients_, [](const auto& entry) { return entry.second.closing; });
+    if (it == clients_.end()) return;
+
+    const Client gone = std::move(it->second);
+    clients_.erase(it);
+    if (!gone.name.empty()) broadcast(gone, "* " + gone.name + " left\n");
+  }  // `gone` closes the socket here
 }

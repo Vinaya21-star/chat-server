@@ -15,7 +15,8 @@ struct Client {
 
 // One thread serves everyone. Only accept_clients() and
 // remove_closed_clients() change which clients are in the map, and neither runs
-// while something loops over it. Everything else marks a client as closing.
+// while something else loops over it. Everything else marks a client as
+// closing.
 class ChatServer {
  public:
   // Starts listening. Port 0 lets the kernel pick a free port; port() tells

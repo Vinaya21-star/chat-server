@@ -64,8 +64,9 @@ class Client:
         NICK is silent when it works, so LIST serves as the confirmation.
         """
         self.send(f"NICK {name}\nLIST\n".encode())
-        reply = self.recv_line()
-        assert reply.startswith("* users:") and name in reply.split(), reply
+        while not (reply := self.recv_line()).startswith("* users:"):
+            assert not reply.startswith("ERR"), reply
+        assert name in reply.split(), reply
 
 
 def wait_until(condition):

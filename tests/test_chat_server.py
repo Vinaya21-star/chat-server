@@ -18,9 +18,14 @@ class ServerTest(unittest.TestCase):
         return client
 
     def join(self, *names):
-        clients = [self.connect() for _ in names]
-        for client, name in zip(clients, names):
+        """Returns one client per name, with all the join lines read."""
+        clients = []
+        for name in names:
+            client = self.connect()
             client.nick(name)
+            for earlier in clients:
+                self.assertEqual(earlier.recv_line(), f"* {name} joined")
+            clients.append(client)
         return clients
 
 
@@ -178,6 +183,35 @@ class MessageTest(ServerTest):
         self.assertEqual(lurker.recv_line(), "* users: asha")
 
 
+class AnnounceTest(ServerTest):
+    def test_leaving_is_announced_however_it_happens(self):
+        ways = {
+            "quit": lambda client: client.send(b"QUIT\n"),
+            "close": Client.close,
+            "reset": Client.reset,
+        }
+        watcher = self.join("watcher")[0]
+        for name, leave in ways.items():
+            client = self.connect()
+            client.nick(name)
+            self.assertEqual(watcher.recv_line(), f"* {name} joined")
+            leave(client)
+            self.assertEqual(watcher.recv_line(), f"* {name} left")
+
+    def test_rename(self):
+        asha, ben = self.join("asha", "ben")
+        asha.send(b"NICK asha\nNICK ash\nMSG hi\n")
+        self.assertEqual(ben.recv_line(), "* asha is now ash")
+        self.assertEqual(ben.recv_line(), "ash: hi")
+        ben.nick("asha")  # the old name is free again
+
+    def test_client_without_a_name_comes_and_goes_silently(self):
+        asha, ben = self.join("asha", "ben")
+        self.connect().close()
+        ben.send(b"MSG hi\n")
+        self.assertEqual(asha.recv_line(), "ben: hi")
+
+
 class QuitTest(ServerTest):
     def test_closes_the_connection(self):
         client = self.connect()
@@ -190,6 +224,7 @@ class QuitTest(ServerTest):
         self.assertIn("ben", asha.recv_line())
         self.assertIsNone(asha.recv_line())
         self.assertEqual(ben.recv_line(), "asha: bye")
+        self.assertEqual(ben.recv_line(), "* asha left")
         ben.send(b"LIST\n")
         self.assertEqual(ben.recv_line(), "* users: ben")
 
