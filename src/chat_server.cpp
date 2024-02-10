@@ -117,6 +117,8 @@ void ChatServer::read_from(Client& client) {
 void ChatServer::handle_line(Client& client, const std::string& line) {
   if (line.starts_with("NICK ")) {
     set_name(client, line.substr(5));
+  } else if (line.starts_with("MSG ")) {
+    say(client, line.substr(4));
   } else if (line == "LIST") {
     list_names(client);
   } else {
@@ -146,6 +148,25 @@ void ChatServer::list_names(Client& client) {
     if (!other.name.empty()) reply += " " + other.name;
   }
   send_text(client, reply + "\n");
+}
+
+void ChatServer::say(Client& client, const std::string& message) {
+  if (client.name.empty()) {
+    send_text(client, "ERR pick a name first\n");
+    return;
+  }
+  broadcast(client, client.name + ": " + message + "\n");
+}
+
+// Sends to everyone in the room but `from`. A client is in the room once it has
+// a name. This loops over clients_, so nothing called from here may add or
+// remove clients.
+void ChatServer::broadcast(const Client& from, const std::string& line) {
+  for (auto& [fd, client] : clients_) {
+    if (&client != &from && !client.name.empty() && !client.closing) {
+      send_text(client, line);
+    }
+  }
 }
 
 void ChatServer::send_text(Client& client, std::string_view text) {

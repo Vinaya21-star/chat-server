@@ -17,6 +17,12 @@ class ServerTest(unittest.TestCase):
         self.addCleanup(client.close)
         return client
 
+    def join(self, *names):
+        clients = [self.connect() for _ in names]
+        for client, name in zip(clients, names):
+            client.nick(name)
+        return clients
+
 
 class ListenTest(ServerTest):
     def test_binds_loopback_only_by_default(self):
@@ -138,6 +144,38 @@ class NameTest(ServerTest):
         for line in (b"", b"HELLO", b"list", b"LIST all", b"NICK", b" LIST"):
             client.send(line + b"\n")
             self.assertEqual(client.recv_line(), "ERR unknown command")
+
+
+class MessageTest(ServerTest):
+    def test_reaches_everyone_else(self):
+        asha, ben, cat = self.join("asha", "ben", "cat")
+        asha.send(b"MSG hello\n")
+        self.assertEqual(ben.recv_line(), "asha: hello")
+        self.assertEqual(cat.recv_line(), "asha: hello")
+        # The next thing asha gets is ben's answer, not a copy of "hello".
+        ben.send(b"MSG hi\n")
+        self.assertEqual(asha.recv_line(), "ben: hi")
+
+    def test_keeps_the_text_as_it_is(self):
+        asha, ben = self.join("asha", "ben")
+        asha.send("MSG  two  spaces, caf\u00e9 \nMSG \n".encode())
+        self.assertEqual(ben.recv_line(), "asha:  two  spaces, caf\u00e9 ")
+        self.assertEqual(ben.recv_line(), "asha: ")
+
+    def test_needs_a_name(self):
+        client = self.connect()
+        client.send(b"MSG hello\n")
+        self.assertEqual(client.recv_line(), "ERR pick a name first")
+
+    def test_client_without_a_name_is_not_in_the_room(self):
+        asha = self.join("asha")[0]
+        lurker = self.connect()
+        lurker.send(b"LIST\n")
+        lurker.recv_line()
+        asha.send(b"MSG hello\nLIST\n")
+        asha.recv_line()  # "hello" has been handled by now
+        lurker.send(b"LIST\n")
+        self.assertEqual(lurker.recv_line(), "* users: asha")
 
 
 if __name__ == "__main__":
