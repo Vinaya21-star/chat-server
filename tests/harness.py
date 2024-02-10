@@ -2,6 +2,7 @@
 
 import os
 import socket
+import struct
 import subprocess
 
 SERVER = os.environ["CHAT_SERVER"]
@@ -48,4 +49,10 @@ class Client:
         return line.decode()
 
     def close(self):
+        self.sock.close()
+
+    def reset(self):
+        """Drops the connection without the normal goodbye (sends RST)."""
+        no_linger = struct.pack("ii", 1, 0)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, no_linger)
         self.sock.close()

@@ -19,7 +19,8 @@ FetchContent_Declare(googletest
   GIT_TAG v1.14.0)
 FetchContent_MakeAvailable(googletest)
 
-add_executable(chat_server src/main.cpp src/chat_server.cpp)
+add_executable(chat_server
+  src/main.cpp src/chat_server.cpp src/extract_lines.cpp)
 target_include_directories(chat_server PRIVATE include)
 
 enable_testing()

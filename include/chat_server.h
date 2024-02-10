@@ -1,9 +1,20 @@
 #pragma once
 
+#include <map>
 #include <string>
+#include <string_view>
 
 #include "unique_fd.h"
 
+struct Client {
+  UniqueFd fd;
+  std::string in;        // received, not yet a full line
+  bool closing = false;  // removed at the end of the current poll pass
+};
+
+// One thread serves everyone. Only accept_clients() and
+// remove_closed_clients() change which clients are in the map, and neither runs
+// while something loops over it. Everything else marks a client as closing.
 class ChatServer {
  public:
   // Starts listening. Port 0 lets the kernel pick a free port; port() tells
@@ -14,5 +25,12 @@ class ChatServer {
   void run();
 
  private:
+  void accept_clients();
+  void read_from(Client& client);
+  void handle_line(Client& client, const std::string& line);
+  void send_text(Client& client, std::string_view text);
+  void remove_closed_clients();
+
   UniqueFd listen_fd_;
+  std::map<int, Client> clients_;  // key: the client's descriptor
 };

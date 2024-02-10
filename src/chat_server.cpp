@@ -2,16 +2,25 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 
 #include <cerrno>
 #include <stdexcept>
 #include <system_error>
+#include <vector>
+
+#include "extract_lines.h"
 
 namespace {
 
 [[noreturn]] void throw_errno(const std::string& what) {
   throw std::system_error(errno, std::generic_category(), what);
+}
+
+// Not a failure: the socket has nothing for us now, or a signal interrupted us.
+bool is_try_again(int error) {
+  return error == EAGAIN || error == EWOULDBLOCK || error == EINTR;
 }
 
 }  // namespace
@@ -24,7 +33,8 @@ ChatServer::ChatServer(int port, const std::string& host) {
     throw std::invalid_argument("not an IPv4 address: " + host);
   }
 
-  listen_fd_ = UniqueFd(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+  listen_fd_ =
+      UniqueFd(socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
   if (listen_fd_.get() < 0) throw_errno("socket");
 
   // Connections from the previous run stay in TIME_WAIT for a minute. Without
@@ -53,18 +63,71 @@ int ChatServer::port() const {
 
 void ChatServer::run() {
   while (true) {
-    const UniqueFd client(accept(listen_fd_.get(), nullptr, nullptr));
-    if (client.get() < 0) throw_errno("accept");
+    std::vector<pollfd> ready;
+    ready.push_back({listen_fd_.get(), POLLIN, 0});
+    for (const auto& [fd, client] : clients_) ready.push_back({fd, POLLIN, 0});
 
-    char chunk[4096];
-    ssize_t received;
-    while ((received = recv(client.get(), chunk, sizeof chunk, 0)) > 0) {
-      // MSG_NOSIGNAL: writing to a closed connection must return an error, not
-      // kill the server with SIGPIPE.
-      if (send(client.get(), chunk, static_cast<size_t>(received),
-               MSG_NOSIGNAL) < 0) {
-        break;
-      }
+    // -1: sleep until something happens, so an idle server uses no CPU.
+    if (poll(ready.data(), ready.size(), -1) < 0) {
+      if (errno == EINTR) continue;
+      throw_errno("poll");
     }
+
+    if (ready[0].revents != 0) accept_clients();
+    for (std::size_t i = 1; i < ready.size(); ++i) {
+      // poll reports POLLHUP and POLLERR without being asked. Reading handles
+      // those too: recv returns 0 or the error, and the client gets removed.
+      if (ready[i].revents != 0) read_from(clients_.at(ready[i].fd));
+    }
+    remove_closed_clients();
   }
+}
+
+void ChatServer::accept_clients() {
+  while (true) {
+    const int fd = accept4(listen_fd_.get(), nullptr, nullptr,
+                           SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if (fd < 0) return;
+    clients_[fd].fd = UniqueFd(fd);
+  }
+}
+
+void ChatServer::read_from(Client& client) {
+  // One recv per pass keeps it fair: a client that sends without pause can't
+  // hold up the others. poll reports it again if there is more to read.
+  char chunk[4096];
+  const ssize_t received = recv(client.fd.get(), chunk, sizeof chunk, 0);
+  if (received < 0) {
+    if (!is_try_again(errno)) client.closing = true;
+    return;
+  }
+  if (received == 0) {
+    client.closing = true;
+    return;
+  }
+
+  client.in.append(chunk, static_cast<std::size_t>(received));
+  for (const std::string& line : extract_lines(client.in)) {
+    handle_line(client, line);
+    if (client.closing) return;
+  }
+}
+
+void ChatServer::handle_line(Client& client, const std::string& line) {
+  send_text(client, line + "\n");
+}
+
+void ChatServer::send_text(Client& client, std::string_view text) {
+  // MSG_NOSIGNAL: writing to a closed connection must return an error, not
+  // kill the server with SIGPIPE.
+  if (send(client.fd.get(), text.data(), text.size(), MSG_NOSIGNAL) < 0 &&
+      !is_try_again(errno)) {
+    client.closing = true;
+  }
+}
+
+void ChatServer::remove_closed_clients() {
+  std::erase_if(clients_, [](const auto& entry) {
+    return entry.second.closing;  // erasing closes the socket (UniqueFd)
+  });
 }

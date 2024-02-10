@@ -1,4 +1,6 @@
+import socket
 import subprocess
+import time
 import unittest
 
 from harness import SERVER, Client, Server
@@ -46,11 +48,44 @@ class ListenTest(ServerTest):
                 self.assertTrue(result.stderr)
 
 
-class EchoTest(ServerTest):
-    def test_sends_back_what_it_receives(self):
-        client = self.connect()
+class ConnectionTest(ServerTest):
+    def assert_works(self, client):
         client.send(b"hello\n")
         self.assertEqual(client.recv_line(), "hello")
+
+    def test_silent_client_does_not_block_others(self):
+        silent = self.connect()
+        silent.send(b"half a li")
+        first, second = self.connect(), self.connect()
+        self.assert_works(second)
+        self.assert_works(first)
+        silent.send(b"ne\n")
+        self.assertEqual(silent.recv_line(), "half a line")
+
+    def test_one_byte_at_a_time(self):
+        client = self.connect()
+        # Without NODELAY the kernel would glue the bytes together again.
+        client.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        for byte in b"one\r\ntwo\n":
+            client.send(bytes([byte]))
+            time.sleep(0.002)
+        self.assertEqual(client.recv_line(), "one")
+        self.assertEqual(client.recv_line(), "two")
+
+    def test_abrupt_disconnect(self):
+        victim, survivor = self.connect(), self.connect()
+        self.assert_works(victim)
+        victim.reset()
+        self.assert_works(survivor)
+
+    def test_disconnect_with_replies_on_the_way(self):
+        """The server writes to a connection that is already gone."""
+        survivor = self.connect()
+        for _ in range(20):
+            victim = self.connect()
+            victim.send(b"x\n" * 1000)
+            victim.reset()
+        self.assert_works(survivor)
 
 
 if __name__ == "__main__":
