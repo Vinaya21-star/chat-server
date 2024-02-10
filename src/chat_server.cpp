@@ -121,6 +121,8 @@ void ChatServer::handle_line(Client& client, const std::string& line) {
     say(client, line.substr(4));
   } else if (line == "LIST") {
     list_names(client);
+  } else if (line == "QUIT") {
+    client.closing = true;
   } else {
     send_text(client, "ERR unknown command\n");
   }

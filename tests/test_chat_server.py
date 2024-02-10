@@ -178,5 +178,21 @@ class MessageTest(ServerTest):
         self.assertEqual(lurker.recv_line(), "* users: asha")
 
 
+class QuitTest(ServerTest):
+    def test_closes_the_connection(self):
+        client = self.connect()
+        client.send(b"QUIT\n")
+        self.assertIsNone(client.recv_line())
+
+    def test_earlier_commands_still_count_and_later_ones_do_not(self):
+        asha, ben = self.join("asha", "ben")
+        asha.send(b"MSG bye\nLIST\nQUIT\nMSG ghost\n")
+        self.assertIn("ben", asha.recv_line())
+        self.assertIsNone(asha.recv_line())
+        self.assertEqual(ben.recv_line(), "asha: bye")
+        ben.send(b"LIST\n")
+        self.assertEqual(ben.recv_line(), "* users: ben")
+
+
 if __name__ == "__main__":
     unittest.main()
