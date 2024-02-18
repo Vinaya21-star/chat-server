@@ -14,6 +14,7 @@
 
 #include "extract_lines.h"
 #include "protocol.h"
+#include "send_pending.h"
 
 namespace {
 
@@ -124,16 +125,7 @@ void ChatServer::read_from(Client& client) {
 }
 
 void ChatServer::write_to(Client& client) {
-  // MSG_NOSIGNAL: writing to a closed connection must return an error, not
-  // kill the server with SIGPIPE.
-  const ssize_t sent =
-      send(client.fd.get(), client.out.data(), client.out.size(), MSG_NOSIGNAL);
-  if (sent >= 0) {
-    // send may take only a part. The rest waits for the next POLLOUT.
-    client.out.erase(0, static_cast<std::size_t>(sent));
-  } else if (!is_try_again(errno)) {
-    client.closing = true;
-  }
+  if (!send_pending(client.fd.get(), client.out)) client.closing = true;
 }
 
 void ChatServer::handle_line(Client& client, const std::string& line) {

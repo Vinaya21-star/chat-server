@@ -20,13 +20,15 @@ FetchContent_Declare(googletest
 FetchContent_MakeAvailable(googletest)
 
 add_executable(chat_server
-  src/main.cpp src/chat_server.cpp src/extract_lines.cpp src/protocol.cpp)
+  src/main.cpp src/chat_server.cpp src/extract_lines.cpp src/protocol.cpp
+  src/send_pending.cpp)
 target_include_directories(chat_server PRIVATE include)
 
 enable_testing()
 add_executable(tests
   tests/extract_lines_test.cpp src/extract_lines.cpp
-  tests/protocol_test.cpp src/protocol.cpp)
+  tests/protocol_test.cpp src/protocol.cpp
+  tests/send_pending_test.cpp src/send_pending.cpp)
 target_include_directories(tests PRIVATE include)
 target_link_libraries(tests PRIVATE GTest::gtest_main)
 include(GoogleTest)
