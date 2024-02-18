@@ -231,6 +231,22 @@ class QuitTest(ServerTest):
         self.assertEqual(ben.recv_line(), "* users: ben")
 
 
+class KeepaliveTest(ServerTest):
+    def test_accepted_sockets_have_a_keepalive_timer(self):
+        """Checks the kernel's timer only, not a real network failure."""
+        client = self.connect()
+        client.nick("asha")
+        with open("/proc/net/tcp") as table:
+            rows = [line.split() for line in table]
+        ends = (f":{self.server.port:04X}", f":{client.sock.getsockname()[1]:04X}")
+        timers = [r[5] for r in rows if (r[1][-5:], r[2][-5:]) == ends]
+        # "02" is the keepalive timer, followed by the hex time left in 1/100 s.
+        self.assertEqual(len(timers), 1)
+        kind, time_left = timers[0].split(":")
+        self.assertEqual(kind, "02")
+        self.assertLessEqual(int(time_left, 16), 60 * 100)
+
+
 class LineLimitTest(ServerTest):
     def setUp(self):
         super().setUp()

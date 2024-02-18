@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 
@@ -29,6 +30,12 @@ constexpr int kAcceptRetryMs = 1000;
   throw std::system_error(errno, std::generic_category(), what);
 }
 
+void set_option(int fd, int level, int option, int value) {
+  if (setsockopt(fd, level, option, &value, sizeof value) < 0) {
+    throw_errno("setsockopt");
+  }
+}
+
 // Not a failure: the socket has nothing for us now, or a signal interrupted us.
 bool is_try_again(int error) {
   return error == EAGAIN || error == EWOULDBLOCK || error == EINTR;
@@ -50,11 +57,16 @@ ChatServer::ChatServer(int port, const std::string& host) {
 
   // Connections from the previous run stay in TIME_WAIT for a minute. Without
   // this, a restart in that time fails with "address already in use".
-  const int on = 1;
-  if (setsockopt(listen_fd_.get(), SOL_SOCKET, SO_REUSEADDR, &on, sizeof on) <
-      0) {
-    throw_errno("setsockopt SO_REUSEADDR");
-  }
+  set_option(listen_fd_.get(), SOL_SOCKET, SO_REUSEADDR, 1);
+
+  // A client that loses power or network never says goodbye. Let the kernel ask
+  // after 60 quiet seconds, and drop the connection after 3 questions, 10
+  // seconds apart, without an answer. Accepted sockets inherit these options.
+  set_option(listen_fd_.get(), SOL_SOCKET, SO_KEEPALIVE, 1);
+  set_option(listen_fd_.get(), IPPROTO_TCP, TCP_KEEPIDLE, 60);
+  set_option(listen_fd_.get(), IPPROTO_TCP, TCP_KEEPINTVL, 10);
+  set_option(listen_fd_.get(), IPPROTO_TCP, TCP_KEEPCNT, 3);
+
   if (bind(listen_fd_.get(), reinterpret_cast<const sockaddr*>(&address),
            sizeof address) < 0) {
     throw_errno("bind");
