@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <iostream>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
@@ -21,6 +22,8 @@ namespace {
 // How much we hold for a client that reads too slowly. The kernel's socket
 // buffers come on top of this.
 constexpr std::size_t kMaxUnsent = 64 * 1024;
+
+constexpr int kAcceptRetryMs = 1000;
 
 [[noreturn]] void throw_errno(const std::string& what) {
   throw std::system_error(errno, std::generic_category(), what);
@@ -72,7 +75,8 @@ int ChatServer::port() const {
 void ChatServer::run() {
   while (true) {
     std::vector<pollfd> ready;
-    ready.push_back({listen_fd_.get(), POLLIN, 0});
+    // poll skips negative descriptors.
+    ready.push_back({accept_paused_ ? -1 : listen_fd_.get(), POLLIN, 0});
     for (const auto& [fd, client] : clients_) {
       // A socket is nearly always writable, so asking for POLLOUT with nothing
       // to send would wake us at once, every time, and use a full CPU core.
@@ -81,12 +85,13 @@ void ChatServer::run() {
     }
 
     // -1: sleep until something happens, so an idle server uses no CPU.
-    if (poll(ready.data(), ready.size(), -1) < 0) {
+    const int timeout_ms = accept_paused_ ? kAcceptRetryMs : -1;
+    if (poll(ready.data(), ready.size(), timeout_ms) < 0) {
       if (errno == EINTR) continue;
       throw_errno("poll");
     }
 
-    if (ready[0].revents != 0) accept_clients();
+    if (ready[0].revents != 0 || accept_paused_) accept_clients();
     for (std::size_t i = 1; i < ready.size(); ++i) {
       Client& client = clients_.at(ready[i].fd);
       if (ready[i].revents & POLLOUT) write_to(client);
@@ -99,11 +104,26 @@ void ChatServer::run() {
 }
 
 void ChatServer::accept_clients() {
+  const bool was_paused = std::exchange(accept_paused_, false);
   while (true) {
     const int fd = accept4(listen_fd_.get(), nullptr, nullptr,
                            SOCK_NONBLOCK | SOCK_CLOEXEC);
-    if (fd < 0) return;
-    clients_[fd].fd = UniqueFd(fd);
+    if (fd >= 0) {
+      clients_[fd].fd = UniqueFd(fd);
+      continue;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return;  // nobody is waiting
+    if (errno == EINTR || errno == ECONNABORTED) continue;
+
+    // Most likely EMFILE: we are out of descriptors. The connection stays in
+    // the kernel's queue, so poll would report it again at once and we would
+    // spin. Look away from the listening socket for a moment instead.
+    accept_paused_ = true;
+    if (!was_paused) {
+      std::cerr << "can't accept clients for now: "
+                << std::generic_category().message(errno) << std::endl;
+    }
+    return;
   }
 }
 

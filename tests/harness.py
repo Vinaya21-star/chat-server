@@ -19,6 +19,11 @@ class Server:
         self.host, port_text = greeting.split()[-1].split(":")
         self.port = int(port_text)
 
+    def cpu_seconds(self):
+        """CPU time used so far, from the kernel's scheduler (in nanoseconds)."""
+        with open(f"/proc/{self.process.pid}/schedstat") as stats:
+            return int(stats.read().split()[0]) / 1e9
+
     def stop(self):
         """Fails if the server had already crashed, for example under ASan."""
         crashed = self.process.poll() is not None

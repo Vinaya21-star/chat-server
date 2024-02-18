@@ -43,5 +43,6 @@ class ChatServer {
   void remove_closed_clients();
 
   UniqueFd listen_fd_;
+  bool accept_paused_ = false;     // out of descriptors or memory
   std::map<int, Client> clients_;  // key: the client's descriptor
 };

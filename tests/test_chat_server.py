@@ -1,10 +1,11 @@
+import resource
 import signal
 import socket
 import subprocess
 import time
 import unittest
 
-from harness import SERVER, Client, Server, kernel_backlog, wait_until
+from harness import SERVER, TIMEOUT, Client, Server, kernel_backlog, wait_until
 
 
 class ServerTest(unittest.TestCase):
@@ -401,6 +402,31 @@ class OutputTest(ServerTest):
 
         heard, _ = self.hear(reader, len(expected))
         self.assertCountEqual(heard, expected)
+
+
+class DescriptorLimitTest(ServerTest):
+    def test_waits_without_spinning_when_out_of_descriptors(self):
+        # 10 descriptors: stdin, stdout, stderr, the listening socket, 6 clients.
+        resource.prlimit(self.server.process.pid, resource.RLIMIT_NOFILE, (10, 10))
+        first, second, *_ = self.join(*(f"client{i}" for i in range(6)))
+        # The kernel completes the connection, but the server can't accept it.
+        waiting = self.connect()
+        waiting.send(b"LIST\n")
+
+        before = self.server.cpu_seconds()
+        waiting.sock.settimeout(1.5)
+        with self.assertRaises(TimeoutError):
+            waiting.recv_line()
+        self.assertLess(self.server.cpu_seconds() - before, 0.1)
+
+        first.send(b"MSG still here\n")
+        self.assertEqual(second.recv_line(), "client0: still here")
+
+        first.close()
+        waiting.sock.settimeout(TIMEOUT)
+        self.assertEqual(
+            waiting.recv_line(), "* users: client1 client2 client3 client4 client5"
+        )
 
 
 if __name__ == "__main__":
