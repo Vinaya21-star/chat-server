@@ -2,6 +2,16 @@
 
 #include <gtest/gtest.h>
 
+TEST(PartialLineLimit, CountsBytesWithoutTheLineEnding) {
+  const std::string longest(kMaxLine, 'x');
+  EXPECT_FALSE(is_partial_line_too_long(""));
+  EXPECT_FALSE(is_partial_line_too_long(longest));
+  EXPECT_TRUE(is_partial_line_too_long(longest + "x"));
+  EXPECT_FALSE(is_partial_line_too_long(longest + "\r"));
+  EXPECT_TRUE(is_partial_line_too_long(longest + "\rx"));
+  EXPECT_TRUE(is_partial_line_too_long(longest + "\r\r"));
+}
+
 TEST(IsValidName, AcceptsLettersDigitsAndUnderscores) {
   EXPECT_TRUE(is_valid_name("a"));
   EXPECT_TRUE(is_valid_name("Asha_99"));

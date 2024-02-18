@@ -34,6 +34,7 @@ class ChatServer {
   void handle_line(Client& client, const std::string& line);
   void set_name(Client& client, const std::string& name);
   void list_names(Client& client);
+  void reject_long_line(Client& client);
   void say(Client& client, const std::string& message);
   void broadcast(const Client& from, const std::string& line);
   void queue_text(Client& client, std::string_view text);

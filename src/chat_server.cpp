@@ -119,9 +119,21 @@ void ChatServer::read_from(Client& client) {
 
   client.in.append(chunk, static_cast<std::size_t>(received));
   for (const std::string& line : extract_lines(client.in)) {
-    handle_line(client, line);
+    if (line.size() > kMaxLine) {
+      reject_long_line(client);
+    } else {
+      handle_line(client, line);
+    }
     if (client.closing) return;
   }
+  // Also checked before the newline arrives. Otherwise a client that never
+  // sends one could fill our memory.
+  if (is_partial_line_too_long(client.in)) reject_long_line(client);
+}
+
+void ChatServer::reject_long_line(Client& client) {
+  queue_text(client, "ERR line too long\n");
+  client.closing = true;
 }
 
 void ChatServer::write_to(Client& client) {

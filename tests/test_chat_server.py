@@ -229,6 +229,42 @@ class QuitTest(ServerTest):
         self.assertEqual(ben.recv_line(), "* users: ben")
 
 
+class LineLimitTest(ServerTest):
+    def setUp(self):
+        super().setUp()
+        self.asha, self.ben = self.join("asha", "ben")
+
+    def test_longest_line_is_accepted(self):
+        text = "x" * (1024 - len("MSG "))
+        for ending in ("\n", "\r\n"):
+            self.asha.send(f"MSG {text}{ending}".encode())
+            self.assertEqual(self.ben.recv_line(), f"asha: {text}")
+
+    def test_longest_line_split_inside_its_ending(self):
+        text = "x" * (1024 - len("MSG "))
+        self.asha.send(f"MSG {text}\r".encode())
+        time.sleep(0.05)  # let the server see it without the "\n"
+        self.asha.send(b"\n")
+        self.assertEqual(self.ben.recv_line(), f"asha: {text}")
+
+    def test_longer_line_disconnects(self):
+        self.asha.send(b"MSG hi\nMSG " + b"x" * 1021 + b"\nMSG ghost\n")
+        self.assertEqual(self.asha.recv_line(), "ERR line too long")
+        self.assertIsNone(self.asha.recv_line())
+        self.assertEqual(self.ben.recv_line(), "asha: hi")
+        self.assertEqual(self.ben.recv_line(), "* asha left")
+
+    def test_limit_applies_without_a_newline(self):
+        self.asha.send(b"x" * 1024)
+        time.sleep(0.05)
+        self.ben.send(b"LIST\n")
+        self.assertEqual(self.ben.recv_line(), "* users: asha ben")
+        self.asha.send(b"x")
+        self.assertEqual(self.asha.recv_line(), "ERR line too long")
+        self.assertIsNone(self.asha.recv_line())
+        self.assertEqual(self.ben.recv_line(), "* asha left")
+
+
 class OutputTest(ServerTest):
     def fill_kernel_buffers(self, reader, talker, want_unsent):
         """talker talks until the server itself holds back data for reader.
