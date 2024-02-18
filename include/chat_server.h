@@ -37,6 +37,8 @@ class ChatServer {
   void reject_long_line(Client& client);
   void say(Client& client, const std::string& message);
   void broadcast(const Client& from, const std::string& line);
+  // Only marks the client as closing if it has too much waiting, so this is
+  // safe to call while looping over clients_.
   void queue_text(Client& client, std::string_view text);
   void remove_closed_clients();
 

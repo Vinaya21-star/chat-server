@@ -1,3 +1,4 @@
+import signal
 import socket
 import subprocess
 import time
@@ -266,53 +267,140 @@ class LineLimitTest(ServerTest):
 
 
 class OutputTest(ServerTest):
-    def fill_kernel_buffers(self, reader, talker, want_unsent):
-        """talker talks until the server itself holds back data for reader.
+    BATCH = 8  # lines
+    LINE = 1000  # bytes that each line takes, with its newline
 
-        reader must not read. Returns the lines that reader should get.
+    def join_slow_reader(self, name):
+        """A small receive buffer, so that it fills up sooner."""
+        client = self.connect(receive_buffer=4096)
+        client.nick(name)
+        return client
+
+    def send_batch(self, talker, name, batch_number):
+        """Returns the lines that everyone else should get."""
+        lines = []
+        for i in range(self.BATCH):
+            start = f"{name}: {batch_number}.{i} "
+            lines.append(start + "x" * (self.LINE - 1 - len(start)))
+        talker.send(
+            "".join("MSG " + line.split(": ", 1)[1] + "\n" for line in lines).encode()
+        )
+        return lines
+
+    def hear(self, client, count):
+        """Reads `count` messages. Returns them and the notices in between."""
+        messages, notices = [], []
+        while len(messages) < count:
+            line = client.recv_line()
+            (notices if line.startswith("* ") else messages).append(line)
+        return messages, notices
+
+    def held_by_server(self, client, total, limit):
+        """How much of `total` bytes sent to client is still in the server.
+
+        That is what isn't in the kernel. New output is there only until the
+        next send, so a result over the limit counts only if it lasts.
         """
-        expected = []
-        total = 0
-        while True:
-            batch = [f"{len(expected) + i:06d}{'x' * 1000}" for i in range(8)]
-            talker.send("".join(f"MSG {text}\n" for text in batch).encode())
-            expected += [f"talker: {text}" for text in batch]
-            total += sum(len(line) + 1 for line in expected[-len(batch) :])
+        for _ in range(60):
+            held = total - kernel_backlog(self.server, client)
+            if held <= limit:
+                break
+            time.sleep(0.005)
+        return held
 
-            # What isn't in the kernel is still in the server's own buffer.
-            # Without a full socket that drops to 0 almost at once.
-            for _ in range(20):
-                unsent = total - kernel_backlog(self.server, reader)
-                if unsent <= 0:
-                    break
-                time.sleep(0.005)
-            if unsent >= want_unsent:
-                return expected
+    def talk_until_held(self, talker, reader, want):
+        """Returns the lines the reader should get. It must not read meanwhile."""
+        lines = []
+        while self.held_by_server(reader, len(lines) * self.LINE, want) <= want:
+            lines += self.send_batch(talker, "talker", len(lines) // self.BATCH)
+        return lines
 
     def test_output_waits_for_a_full_socket(self):
-        talker = self.connect()
-        reader = self.connect(receive_buffer=4096)
-        reader.nick("reader")
-        talker.nick("talker")
+        reader = self.join_slow_reader("reader")
+        talker = self.join("talker")[0]
         self.assertEqual(reader.recv_line(), "* talker joined")
 
-        expected = self.fill_kernel_buffers(reader, talker, want_unsent=10_000)
-        for line in expected:
+        lines = self.talk_until_held(talker, reader, want=10_000)
+        for line in lines:
             self.assertEqual(reader.recv_line(), line)
         # Both connections still work afterwards.
         reader.send(b"MSG got it\n")
         self.assertEqual(talker.recv_line(), "reader: got it")
 
     def test_quit_does_not_wait_for_a_client_that_never_reads(self):
-        talker = self.connect()
-        reader = self.connect(receive_buffer=4096)
-        reader.nick("reader")
-        talker.nick("talker")
+        reader = self.join_slow_reader("reader")
+        talker = self.join("talker")[0]
         reader.recv_line()
 
-        self.fill_kernel_buffers(reader, talker, want_unsent=10_000)
+        self.talk_until_held(talker, reader, want=10_000)
         reader.send(b"QUIT\n")
         self.assertEqual(talker.recv_line(), "* reader left")
+
+    def test_never_reading_client_is_disconnected_at_64_kb(self):
+        victim = self.join_slow_reader("victim")
+        talker, listener = self.join("talker", "listener")
+        victim.recv_line()
+        victim.recv_line()
+
+        total = held = batch_number = 0
+        while True:
+            lines = self.send_batch(talker, "talker", batch_number)
+            batch_number += 1
+            # The listener gets everything, in order, while the victim is stuck.
+            heard, notices = self.hear(listener, len(lines))
+            self.assertEqual(heard, lines)
+
+            held_before = held
+            total += len(lines) * self.LINE
+            held = self.held_by_server(victim, total, 64 * 1024)
+            if held > 64 * 1024 and not notices:
+                notices = [listener.recv_line()]
+            if notices:
+                break
+
+        self.assertEqual(notices, ["* victim left"])
+        # It was cut off for having about 64 KB waiting, not much earlier.
+        self.assertGreater(held_before, 64 * 1024 - 2 * self.BATCH * self.LINE)
+
+    def test_clients_over_the_limit_in_the_same_broadcast(self):
+        """The server must not remove clients while it loops over them."""
+        # Healthy clients before, between and after the ones that get dropped,
+        # because the server goes through them in the order they connected.
+        victims, listeners = [], []
+        talker = self.join("talker")[0]
+        for i in range(4):
+            listeners.append(self.connect())
+            listeners[-1].nick(f"listener{i}")
+            victims.append(self.join_slow_reader(f"victim{i}"))
+        listeners.append(self.connect())
+        listeners[-1].nick("last")
+
+        left = [set() for _ in listeners]
+        batch_number = 0
+        while any(len(names) < len(victims) for names in left):
+            lines = self.send_batch(talker, "talker", batch_number)
+            batch_number += 1
+            for listener, names in zip(listeners, left):
+                heard, notices = self.hear(listener, len(lines))
+                self.assertEqual(heard, lines)
+                names.update(n for n in notices if n.endswith(" left"))
+        for names in left:
+            self.assertEqual(names, {f"* victim{i} left" for i in range(4)})
+
+    def test_fast_reader_survives_a_burst_over_the_limit(self):
+        """20 clients talk in the same pass: 80 KB for each of the others."""
+        talkers = self.join(*(f"talker{i}" for i in range(20)))
+        reader = self.connect()
+        reader.nick("reader")
+        # While the server is stopped, everything piles up for a single pass.
+        self.server.process.send_signal(signal.SIGSTOP)
+        expected = []
+        for i, talker in enumerate(talkers):
+            expected += self.send_batch(talker, f"talker{i}", 0)
+        self.server.process.send_signal(signal.SIGCONT)
+
+        heard, _ = self.hear(reader, len(expected))
+        self.assertCountEqual(heard, expected)
 
 
 if __name__ == "__main__":

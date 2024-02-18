@@ -18,6 +18,10 @@
 
 namespace {
 
+// How much we hold for a client that reads too slowly. The kernel's socket
+// buffers come on top of this.
+constexpr std::size_t kMaxUnsent = 64 * 1024;
+
 [[noreturn]] void throw_errno(const std::string& what) {
   throw std::system_error(errno, std::generic_category(), what);
 }
@@ -206,6 +210,19 @@ void ChatServer::broadcast(const Client& from, const std::string& line) {
 }
 
 void ChatServer::queue_text(Client& client, std::string_view text) {
+  if (client.out.size() + text.size() > kMaxUnsent) {
+    // When many clients talk in the same pass, even a fast reader can have this
+    // much queued, because we haven't tried to send any of it yet. So try now,
+    // and only blame the client if its socket is full. (Linux reports POLLOUT
+    // only once about a third of the socket's buffer is free, so this can work
+    // even when poll said nothing.)
+    write_to(client);
+    if (client.out.size() + text.size() > kMaxUnsent) {
+      client.out.clear();
+      client.closing = true;  // removed after the pass: we may be in broadcast
+      return;
+    }
+  }
   client.out += text;
 }
 
