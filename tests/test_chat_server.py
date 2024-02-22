@@ -31,6 +31,14 @@ class ServerTest(unittest.TestCase):
         return clients
 
 
+    def assert_idle(self):
+        """The server must sleep in poll, not go around the loop."""
+        wakeups, cpu = self.server.wakeups(), self.server.cpu_seconds()
+        time.sleep(1)
+        self.assertLessEqual(self.server.wakeups() - wakeups, 2)
+        self.assertLess(self.server.cpu_seconds() - cpu, 0.01)
+
+
 class ListenTest(ServerTest):
     def test_binds_loopback_only_by_default(self):
         self.assertEqual(self.server.host, "127.0.0.1")
@@ -344,6 +352,12 @@ class OutputTest(ServerTest):
         reader.send(b"MSG got it\n")
         self.assertEqual(talker.recv_line(), "reader: got it")
 
+    def test_sleeps_while_output_waits_for_a_full_socket(self):
+        reader = self.join_slow_reader("reader")
+        talker = self.join("talker")[0]
+        self.talk_until_held(talker, reader, want=10_000)
+        self.assert_idle()
+
     def test_quit_does_not_wait_for_a_client_that_never_reads(self):
         reader = self.join_slow_reader("reader")
         talker = self.join("talker")[0]
@@ -443,6 +457,16 @@ class DescriptorLimitTest(ServerTest):
         self.assertEqual(
             waiting.recv_line(), "* users: client1 client2 client3 client4 client5"
         )
+
+
+class IdleTest(ServerTest):
+    def test_sleeps_when_nobody_is_typing(self):
+        clients = [self.connect() for _ in range(100)]
+        for i, client in enumerate(clients):
+            client.nick(f"client{i}")
+        clients[0].send(b"MSG half a li")
+        time.sleep(0.1)
+        self.assert_idle()
 
 
 class ShutdownTest(ServerTest):

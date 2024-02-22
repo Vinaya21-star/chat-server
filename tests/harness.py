@@ -24,6 +24,13 @@ class Server:
         with open(f"/proc/{self.process.pid}/schedstat") as stats:
             return int(stats.read().split()[0]) / 1e9
 
+    def wakeups(self):
+        """How often the server has gone to sleep so far, so also woken up."""
+        with open(f"/proc/{self.process.pid}/status") as status:
+            for line in status:
+                if line.startswith("voluntary_ctxt_switches:"):
+                    return int(line.split()[1])
+
     def stop(self):
         """Fails unless the server ran until now and then exited cleanly.
 
