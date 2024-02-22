@@ -4,10 +4,12 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <csignal>
 #include <iostream>
 #include <stdexcept>
 #include <system_error>
@@ -72,6 +74,18 @@ ChatServer::ChatServer(int port, const std::string& host) {
     throw_errno("bind");
   }
   if (listen(listen_fd_.get(), SOMAXCONN) < 0) throw_errno("listen");
+
+  // Take Ctrl-C and kill as input to the poll loop. A normal signal handler
+  // could run just before poll goes to sleep, and we would miss it.
+  sigset_t stop_signals;
+  sigemptyset(&stop_signals);
+  sigaddset(&stop_signals, SIGINT);
+  sigaddset(&stop_signals, SIGTERM);
+  if (sigprocmask(SIG_BLOCK, &stop_signals, nullptr) < 0) {
+    throw_errno("sigprocmask");
+  }
+  signal_fd_ = UniqueFd(signalfd(-1, &stop_signals, SFD_CLOEXEC));
+  if (signal_fd_.get() < 0) throw_errno("signalfd");
 }
 
 int ChatServer::port() const {
@@ -89,6 +103,7 @@ void ChatServer::run() {
     std::vector<pollfd> ready;
     // poll skips negative descriptors.
     ready.push_back({accept_paused_ ? -1 : listen_fd_.get(), POLLIN, 0});
+    ready.push_back({signal_fd_.get(), POLLIN, 0});
     for (const auto& [fd, client] : clients_) {
       // A socket is nearly always writable, so asking for POLLOUT with nothing
       // to send would wake us at once, every time, and use a full CPU core.
@@ -103,8 +118,9 @@ void ChatServer::run() {
       throw_errno("poll");
     }
 
+    if (ready[1].revents != 0) return;
     if (ready[0].revents != 0 || accept_paused_) accept_clients();
-    for (std::size_t i = 1; i < ready.size(); ++i) {
+    for (std::size_t i = 2; i < ready.size(); ++i) {
       Client& client = clients_.at(ready[i].fd);
       if (ready[i].revents & POLLOUT) write_to(client);
       // poll reports POLLHUP and POLLERR without being asked. Reading handles

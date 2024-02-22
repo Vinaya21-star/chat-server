@@ -422,8 +422,8 @@ class OutputTest(ServerTest):
 
 class DescriptorLimitTest(ServerTest):
     def test_waits_without_spinning_when_out_of_descriptors(self):
-        # 10 descriptors: stdin, stdout, stderr, the listening socket, 6 clients.
-        resource.prlimit(self.server.process.pid, resource.RLIMIT_NOFILE, (10, 10))
+        # 11 descriptors: the 3 standard ones, 2 for listening and signals, 6 clients.
+        resource.prlimit(self.server.process.pid, resource.RLIMIT_NOFILE, (11, 11))
         first, second, *_ = self.join(*(f"client{i}" for i in range(6)))
         # The kernel completes the connection, but the server can't accept it.
         waiting = self.connect()
@@ -443,6 +443,20 @@ class DescriptorLimitTest(ServerTest):
         self.assertEqual(
             waiting.recv_line(), "* users: client1 client2 client3 client4 client5"
         )
+
+
+class ShutdownTest(ServerTest):
+    def test_stop_signals(self):
+        for stop_signal in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(stop_signal=stop_signal):
+                server = Server()
+                client = Client(server)
+                self.addCleanup(client.close)
+                client.nick("asha")
+                server.process.send_signal(stop_signal)
+                self.assertEqual(server.process.wait(TIMEOUT), 0)
+                server.process.stdout.close()
+                self.assertIsNone(client.recv_line())
 
 
 if __name__ == "__main__":

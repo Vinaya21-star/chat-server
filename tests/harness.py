@@ -25,12 +25,15 @@ class Server:
             return int(stats.read().split()[0]) / 1e9
 
     def stop(self):
-        """Fails if the server had already crashed, for example under ASan."""
-        crashed = self.process.poll() is not None
+        """Fails unless the server ran until now and then exited cleanly.
+
+        A sanitizer finding, including a leak found at exit, gives another status.
+        """
+        running = self.process.poll() is None
         self.process.terminate()
-        self.process.wait(TIMEOUT)
+        status = self.process.wait(TIMEOUT)
         self.process.stdout.close()
-        assert not crashed, f"server died with status {self.process.returncode}"
+        assert running and status == 0, f"server exited with status {status}"
 
 
 class Client:

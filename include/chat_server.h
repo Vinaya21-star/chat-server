@@ -25,7 +25,7 @@ class ChatServer {
   explicit ChatServer(int port, const std::string& host = "127.0.0.1");
 
   int port() const;
-  void run();
+  void run();  // returns after SIGINT or SIGTERM
 
  private:
   void accept_clients();
@@ -43,6 +43,7 @@ class ChatServer {
   void remove_closed_clients();
 
   UniqueFd listen_fd_;
+  UniqueFd signal_fd_;             // readable once we are told to stop
   bool accept_paused_ = false;     // out of descriptors or memory
   std::map<int, Client> clients_;  // key: the client's descriptor
 };
