@@ -51,7 +51,11 @@ class Server:
         """
         running = self.process.poll() is None
         self.process.terminate()
-        status = self.process.wait(TIMEOUT)
+        try:
+            status = self.process.wait(TIMEOUT)
+        except subprocess.TimeoutExpired:
+            self.process.kill()  # leave nothing running behind
+            status = self.process.wait()
         self.process.stdout.close()
         assert running and status == 0, f"server exited with status {status}"
 
