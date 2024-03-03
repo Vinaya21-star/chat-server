@@ -1,6 +1,5 @@
 import resource
 import signal
-import socket
 import subprocess
 import time
 import unittest
@@ -84,8 +83,6 @@ class ConnectionTest(ServerTest):
 
     def test_one_byte_at_a_time(self):
         client = self.connect()
-        # Without NODELAY the kernel would glue the bytes together again.
-        client.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         for byte in b"NICK slow\r\nLIST\n":
             client.send(bytes([byte]))
             time.sleep(0.002)
@@ -393,6 +390,31 @@ class OutputTest(ServerTest):
         # It was cut off for having about 64 KB waiting, not much earlier.
         self.assertGreater(held_before, 64 * 1024 - 2 * self.BATCH * self.LINE)
 
+    def test_nothing_from_a_client_after_it_was_dropped(self):
+        """It is dropped and its own message is read in the same pass."""
+        talkers = self.join(*(f"talker{i}" for i in range(20)))
+        listener = self.connect()
+        listener.nick("listener")
+        # Connected last, so the server gets to it after all the talkers.
+        victim = self.join_slow_reader("victim")
+        self.assertEqual(listener.recv_line(), "* victim joined")
+
+        for round_number in range(1000):
+            self.server.pause()
+            for talker in talkers:
+                talker.send((b"MSG " + b"x" * 995 + b"\n") * 4)  # one recv
+            victim.send(b"MSG round %d\n" % round_number)
+            self.server.resume()
+
+            for _ in range(4 * len(talkers)):
+                # "* victim left" here means that the previous round had both.
+                self.assertRegex(listener.recv_line()[:20], "^talker")
+            line = listener.recv_line()
+            if line == "* victim left":
+                return
+            self.assertEqual(line, f"victim: round {round_number}")
+        self.fail("the victim was never dropped")
+
     def test_clients_over_the_limit_in_the_same_broadcast(self):
         """The server must not remove clients while it loops over them."""
         # Healthy clients before, between and after the ones that get dropped,
@@ -423,12 +445,11 @@ class OutputTest(ServerTest):
         talkers = self.join(*(f"talker{i}" for i in range(20)))
         reader = self.connect()
         reader.nick("reader")
-        # While the server is stopped, everything piles up for a single pass.
-        self.server.process.send_signal(signal.SIGSTOP)
+        self.server.pause()
         expected = []
         for i, talker in enumerate(talkers):
             expected += self.send_batch(talker, f"talker{i}", 0)
-        self.server.process.send_signal(signal.SIGCONT)
+        self.server.resume()
 
         heard, _ = self.hear(reader, len(expected))
         self.assertCountEqual(heard, expected)

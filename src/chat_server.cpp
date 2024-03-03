@@ -122,6 +122,7 @@ void ChatServer::run() {
     if (ready[0].revents != 0 || accept_paused_) accept_clients();
     for (std::size_t i = 2; i < ready.size(); ++i) {
       Client& client = clients_.at(ready[i].fd);
+      if (client.closing) continue;  // dropped by a broadcast in this pass
       if (ready[i].revents & POLLOUT) write_to(client);
       // poll reports POLLHUP and POLLERR without being asked. Reading handles
       // those too: recv returns 0 or the error, and the client gets removed.

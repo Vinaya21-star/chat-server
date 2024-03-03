@@ -1,6 +1,7 @@
 """Starts the real server binary and talks to it over TCP."""
 
 import os
+import signal
 import socket
 import struct
 import subprocess
@@ -31,6 +32,18 @@ class Server:
                 if line.startswith("voluntary_ctxt_switches:"):
                     return int(line.split()[1])
 
+    def pause(self):
+        """Whatever clients send until resume() is read in a single poll pass."""
+        self.process.send_signal(signal.SIGSTOP)
+        wait_until(self._is_stopped)
+
+    def _is_stopped(self):
+        with open(f"/proc/{self.process.pid}/stat") as stat:
+            return stat.read().rsplit(")", 1)[1].split()[0] == "T"
+
+    def resume(self):
+        self.process.send_signal(signal.SIGCONT)
+
     def stop(self):
         """Fails unless the server ran until now and then exited cleanly.
 
@@ -51,6 +64,9 @@ class Client:
             # Only works before connecting. A small buffer fills up sooner.
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive_buffer)
         self.sock.connect((server.host, server.port))
+        # Send at once. Otherwise the kernel may hold back small writes and glue
+        # them together, and the tests couldn't tell what arrives when.
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.buffer = b""
 
     def send(self, data):
