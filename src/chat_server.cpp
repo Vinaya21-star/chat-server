@@ -2,15 +2,11 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <poll.h>
-#include <sys/signalfd.h>
 #include <sys/socket.h>
 
 #include <algorithm>
 #include <cerrno>
-#include <csignal>
-#include <iostream>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
@@ -26,16 +22,8 @@ namespace {
 // buffers come on top of this.
 constexpr std::size_t kMaxUnsent = 64 * 1024;
 
-constexpr int kAcceptRetryMs = 1000;
-
 [[noreturn]] void throw_errno(const std::string& what) {
   throw std::system_error(errno, std::generic_category(), what);
-}
-
-void set_option(int fd, int level, int option, int value) {
-  if (setsockopt(fd, level, option, &value, sizeof value) < 0) {
-    throw_errno("setsockopt");
-  }
 }
 
 // Not a failure: the socket has nothing for us now, or a signal interrupted us.
@@ -59,33 +47,16 @@ ChatServer::ChatServer(int port, const std::string& host) {
 
   // Connections from the previous run stay in TIME_WAIT for a minute. Without
   // this, a restart in that time fails with "address already in use".
-  set_option(listen_fd_.get(), SOL_SOCKET, SO_REUSEADDR, 1);
-
-  // A client that loses power or network never says goodbye. Let the kernel ask
-  // after 60 quiet seconds, and drop the connection after 3 questions, 10
-  // seconds apart, without an answer. Accepted sockets inherit these options.
-  set_option(listen_fd_.get(), SOL_SOCKET, SO_KEEPALIVE, 1);
-  set_option(listen_fd_.get(), IPPROTO_TCP, TCP_KEEPIDLE, 60);
-  set_option(listen_fd_.get(), IPPROTO_TCP, TCP_KEEPINTVL, 10);
-  set_option(listen_fd_.get(), IPPROTO_TCP, TCP_KEEPCNT, 3);
-
+  const int on = 1;
+  if (setsockopt(listen_fd_.get(), SOL_SOCKET, SO_REUSEADDR, &on, sizeof on) <
+      0) {
+    throw_errno("setsockopt SO_REUSEADDR");
+  }
   if (bind(listen_fd_.get(), reinterpret_cast<const sockaddr*>(&address),
            sizeof address) < 0) {
     throw_errno("bind");
   }
   if (listen(listen_fd_.get(), SOMAXCONN) < 0) throw_errno("listen");
-
-  // Take Ctrl-C and kill as input to the poll loop. A normal signal handler
-  // could run just before poll goes to sleep, and we would miss it.
-  sigset_t stop_signals;
-  sigemptyset(&stop_signals);
-  sigaddset(&stop_signals, SIGINT);
-  sigaddset(&stop_signals, SIGTERM);
-  if (sigprocmask(SIG_BLOCK, &stop_signals, nullptr) < 0) {
-    throw_errno("sigprocmask");
-  }
-  signal_fd_ = UniqueFd(signalfd(-1, &stop_signals, SFD_CLOEXEC));
-  if (signal_fd_.get() < 0) throw_errno("signalfd");
 }
 
 int ChatServer::port() const {
@@ -101,9 +72,7 @@ int ChatServer::port() const {
 void ChatServer::run() {
   while (true) {
     std::vector<pollfd> ready;
-    // poll skips negative descriptors.
-    ready.push_back({accept_paused_ ? -1 : listen_fd_.get(), POLLIN, 0});
-    ready.push_back({signal_fd_.get(), POLLIN, 0});
+    ready.push_back({listen_fd_.get(), POLLIN, 0});
     for (const auto& [fd, client] : clients_) {
       // A socket is nearly always writable, so asking for POLLOUT with nothing
       // to send would wake us at once, every time, and use a full CPU core.
@@ -112,17 +81,15 @@ void ChatServer::run() {
     }
 
     // -1: sleep until something happens, so an idle server uses no CPU.
-    const int timeout_ms = accept_paused_ ? kAcceptRetryMs : -1;
-    if (poll(ready.data(), ready.size(), timeout_ms) < 0) {
+    if (poll(ready.data(), ready.size(), -1) < 0) {
       if (errno == EINTR) continue;
       throw_errno("poll");
     }
 
-    if (ready[1].revents != 0) return;
-    if (ready[0].revents != 0 || accept_paused_) accept_clients();
-    for (std::size_t i = 2; i < ready.size(); ++i) {
+    if (ready[0].revents != 0) accept_clients();
+    for (std::size_t i = 1; i < ready.size(); ++i) {
       Client& client = clients_.at(ready[i].fd);
-      if (client.closing) continue;  // dropped by a broadcast in this pass
+      if (client.closing) continue;  // A broadcast may have dropped this client.
       if (ready[i].revents & POLLOUT) write_to(client);
       // poll reports POLLHUP and POLLERR without being asked. Reading handles
       // those too: recv returns 0 or the error, and the client gets removed.
@@ -133,26 +100,11 @@ void ChatServer::run() {
 }
 
 void ChatServer::accept_clients() {
-  const bool was_paused = std::exchange(accept_paused_, false);
   while (true) {
     const int fd = accept4(listen_fd_.get(), nullptr, nullptr,
                            SOCK_NONBLOCK | SOCK_CLOEXEC);
-    if (fd >= 0) {
-      clients_[fd].fd = UniqueFd(fd);
-      continue;
-    }
-    if (errno == EAGAIN || errno == EWOULDBLOCK) return;  // nobody is waiting
-    if (errno == EINTR || errno == ECONNABORTED) continue;
-
-    // Most likely EMFILE: we are out of descriptors. The connection stays in
-    // the kernel's queue, so poll would report it again at once and we would
-    // spin. Look away from the listening socket for a moment instead.
-    accept_paused_ = true;
-    if (!was_paused) {
-      std::cerr << "can't accept clients for now: "
-                << std::generic_category().message(errno) << std::endl;
-    }
-    return;
+    if (fd < 0) return;
+    clients_[fd].fd = UniqueFd(fd);
   }
 }
 

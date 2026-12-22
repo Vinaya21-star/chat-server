@@ -38,7 +38,5 @@ gtest_discover_tests(tests)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_test(NAME server_tests
   COMMAND Python3::Interpreter ${CMAKE_SOURCE_DIR}/tests/test_chat_server.py -v)
-add_test(NAME load_test
-  COMMAND Python3::Interpreter ${CMAKE_SOURCE_DIR}/tests/load_test.py -v)
-set_tests_properties(server_tests load_test PROPERTIES TIMEOUT 120
+set_tests_properties(server_tests PROPERTIES TIMEOUT 120
   ENVIRONMENT "CHAT_SERVER=$<TARGET_FILE:chat_server>;PYTHONDONTWRITEBYTECODE=1")

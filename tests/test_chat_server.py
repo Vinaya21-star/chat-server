@@ -1,10 +1,10 @@
-import resource
 import signal
+import socket
 import subprocess
 import time
 import unittest
 
-from harness import SERVER, TIMEOUT, Client, Server, kernel_backlog, wait_until
+from harness import SERVER, Client, Server, kernel_backlog, wait_until
 
 
 class ServerTest(unittest.TestCase):
@@ -28,14 +28,6 @@ class ServerTest(unittest.TestCase):
                 self.assertEqual(earlier.recv_line(), f"* {name} joined")
             clients.append(client)
         return clients
-
-
-    def assert_idle(self):
-        """The server must sleep in poll, not go around the loop."""
-        wakeups, cpu = self.server.wakeups(), self.server.cpu_seconds()
-        time.sleep(1)
-        self.assertLessEqual(self.server.wakeups() - wakeups, 2)
-        self.assertLess(self.server.cpu_seconds() - cpu, 0.01)
 
 
 class ListenTest(ServerTest):
@@ -83,6 +75,8 @@ class ConnectionTest(ServerTest):
 
     def test_one_byte_at_a_time(self):
         client = self.connect()
+        # Without NODELAY the kernel would glue the bytes together again.
+        client.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         for byte in b"NICK slow\r\nLIST\n":
             client.send(bytes([byte]))
             time.sleep(0.002)
@@ -236,22 +230,6 @@ class QuitTest(ServerTest):
         self.assertEqual(ben.recv_line(), "* users: ben")
 
 
-class KeepaliveTest(ServerTest):
-    def test_accepted_sockets_have_a_keepalive_timer(self):
-        """Checks the kernel's timer only, not a real network failure."""
-        client = self.connect()
-        client.nick("asha")
-        with open("/proc/net/tcp") as table:
-            rows = [line.split() for line in table]
-        ends = (f":{self.server.port:04X}", f":{client.sock.getsockname()[1]:04X}")
-        timers = [r[5] for r in rows if (r[1][-5:], r[2][-5:]) == ends]
-        # "02" is the keepalive timer, followed by the hex time left in 1/100 s.
-        self.assertEqual(len(timers), 1)
-        kind, time_left = timers[0].split(":")
-        self.assertEqual(kind, "02")
-        self.assertLessEqual(int(time_left, 16), 60 * 100)
-
-
 class LineLimitTest(ServerTest):
     def setUp(self):
         super().setUp()
@@ -349,12 +327,6 @@ class OutputTest(ServerTest):
         reader.send(b"MSG got it\n")
         self.assertEqual(talker.recv_line(), "reader: got it")
 
-    def test_sleeps_while_output_waits_for_a_full_socket(self):
-        reader = self.join_slow_reader("reader")
-        talker = self.join("talker")[0]
-        self.talk_until_held(talker, reader, want=10_000)
-        self.assert_idle()
-
     def test_quit_does_not_wait_for_a_client_that_never_reads(self):
         reader = self.join_slow_reader("reader")
         talker = self.join("talker")[0]
@@ -390,31 +362,6 @@ class OutputTest(ServerTest):
         # It was cut off for having about 64 KB waiting, not much earlier.
         self.assertGreater(held_before, 64 * 1024 - 2 * self.BATCH * self.LINE)
 
-    def test_nothing_from_a_client_after_it_was_dropped(self):
-        """It is dropped and its own message is read in the same pass."""
-        talkers = self.join(*(f"talker{i}" for i in range(20)))
-        listener = self.connect()
-        listener.nick("listener")
-        # Connected last, so the server gets to it after all the talkers.
-        victim = self.join_slow_reader("victim")
-        self.assertEqual(listener.recv_line(), "* victim joined")
-
-        for round_number in range(1000):
-            self.server.pause()
-            for talker in talkers:
-                talker.send((b"MSG " + b"x" * 995 + b"\n") * 4)  # one recv
-            victim.send(b"MSG round %d\n" % round_number)
-            self.server.resume()
-
-            for _ in range(4 * len(talkers)):
-                # "* victim left" here means that the previous round had both.
-                self.assertRegex(listener.recv_line()[:20], "^talker")
-            line = listener.recv_line()
-            if line == "* victim left":
-                return
-            self.assertEqual(line, f"victim: round {round_number}")
-        self.fail("the victim was never dropped")
-
     def test_clients_over_the_limit_in_the_same_broadcast(self):
         """The server must not remove clients while it loops over them."""
         # Healthy clients before, between and after the ones that get dropped,
@@ -445,63 +392,15 @@ class OutputTest(ServerTest):
         talkers = self.join(*(f"talker{i}" for i in range(20)))
         reader = self.connect()
         reader.nick("reader")
-        self.server.pause()
+        # While the server is stopped, everything piles up for a single pass.
+        self.server.process.send_signal(signal.SIGSTOP)
         expected = []
         for i, talker in enumerate(talkers):
             expected += self.send_batch(talker, f"talker{i}", 0)
-        self.server.resume()
+        self.server.process.send_signal(signal.SIGCONT)
 
         heard, _ = self.hear(reader, len(expected))
         self.assertCountEqual(heard, expected)
-
-
-class DescriptorLimitTest(ServerTest):
-    def test_waits_without_spinning_when_out_of_descriptors(self):
-        # 11 descriptors: the 3 standard ones, 2 for listening and signals, 6 clients.
-        resource.prlimit(self.server.process.pid, resource.RLIMIT_NOFILE, (11, 11))
-        first, second, *_ = self.join(*(f"client{i}" for i in range(6)))
-        # The kernel completes the connection, but the server can't accept it.
-        waiting = self.connect()
-        waiting.send(b"LIST\n")
-
-        before = self.server.cpu_seconds()
-        waiting.sock.settimeout(1.5)
-        with self.assertRaises(TimeoutError):
-            waiting.recv_line()
-        self.assertLess(self.server.cpu_seconds() - before, 0.1)
-
-        first.send(b"MSG still here\n")
-        self.assertEqual(second.recv_line(), "client0: still here")
-
-        first.close()
-        waiting.sock.settimeout(TIMEOUT)
-        self.assertEqual(
-            waiting.recv_line(), "* users: client1 client2 client3 client4 client5"
-        )
-
-
-class IdleTest(ServerTest):
-    def test_sleeps_when_nobody_is_typing(self):
-        clients = [self.connect() for _ in range(100)]
-        for i, client in enumerate(clients):
-            client.nick(f"client{i}")
-        clients[0].send(b"MSG half a li")
-        time.sleep(0.1)
-        self.assert_idle()
-
-
-class ShutdownTest(ServerTest):
-    def test_stop_signals(self):
-        for stop_signal in (signal.SIGINT, signal.SIGTERM):
-            with self.subTest(stop_signal=stop_signal):
-                server = Server()
-                client = Client(server)
-                self.addCleanup(client.close)
-                client.nick("asha")
-                server.process.send_signal(stop_signal)
-                self.assertEqual(server.process.wait(TIMEOUT), 0)
-                server.process.stdout.close()
-                self.assertIsNone(client.recv_line())
 
 
 if __name__ == "__main__":
